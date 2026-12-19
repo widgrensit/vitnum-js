@@ -20,4 +20,6 @@ Bun and edge runtimes, so it stays small and has no runtime dependencies.
 - Publishing to npm is done by hand by a maintainer; the version in
   `package.json` is not bumped by CI.
 - Every change goes through a PR with green CI (Biome, `tsc`, tests on Node
-  20, 22 and 24, `npm audit --omit=dev`).
+  20, 22, 24 and 26, `npm audit`); `ci-ok` sums up every job.
+- `.github/workflows/release.yml` and `cliff.toml` are shared byte for byte
+  with the other SDK repos: never edit them here.

@@ -6,7 +6,11 @@ import { KEY, type Pki, pki, RECEIPT, type Running, reply, start } from "./serve
 
 const EVENT = { eventId: "e-1", aiSystem: "s", kind: "k", occurredAt: new Date(0) } satisfies Event;
 
-const code = (error: Error) => String((error.cause as { cause?: { code?: unknown } }).cause?.code);
+// The global fetch keeps the whole cause; an injected one keeps a tag with the code.
+const code = (error: Error) => {
+  const cause = error.cause as { code?: unknown; cause?: { code?: unknown } };
+  return String(cause.code ?? cause.cause?.code);
+};
 
 // How a user trusts a private CA: undici's fetch with its own Agent.
 function trusting(ca: string): Fetch {
@@ -15,33 +19,29 @@ function trusting(ca: string): Fetch {
 }
 
 describe("tls", () => {
-  let certs: Pki;
-  let good: Running;
-  let wrongName: Running;
+  let pkis: Pki;
+  const servers: Partial<Record<keyof Pki["certs"], Running>> = {};
+  const server = (name: keyof Pki["certs"]) => servers[name] as Running;
 
   before(async () => {
-    certs = pki();
-    good = await start((_req, res) => reply(res, 201, RECEIPT), {
-      key: certs.key,
-      cert: certs.cert,
-    });
-    wrongName = await start((_req, res) => reply(res, 201, RECEIPT), {
-      key: certs.otherKey,
-      cert: certs.otherCert,
-    });
+    pkis = pki();
+    for (const name of ["server", "other", "eku", "chained"] as const) {
+      servers[name] = await start((_req, res) => reply(res, 201, RECEIPT), pkis.certs[name]);
+    }
   });
 
   after(async () => {
-    await Promise.all([good.close(), wrongName.close()]);
+    await Promise.all(Object.values(servers).map((s) => s.close()));
   });
 
   it("accepts a server whose CA is given", async () => {
-    const client = new Client({ url: good.url, key: KEY, fetch: trusting(certs.ca) });
+    const client = new Client({ url: server("server").url, key: KEY, fetch: trusting(pkis.ca) });
     assert.equal((await client.send(EVENT)).eventId, "e-1");
-    assert.equal(good.seen.length, 1);
+    assert.equal(server("server").seen.length, 1);
   });
 
   it("refuses it with the system store, at once", async () => {
+    const good = server("server");
     const before = good.connections;
     const seen = good.seen.length;
     const t0 = performance.now();
@@ -55,18 +55,21 @@ describe("tls", () => {
     assert.ok(performance.now() - t0 < 250);
   });
 
-  it("refuses a hostname mismatch, at once", async () => {
-    const client = new Client({
-      url: wrongName.url,
-      key: KEY,
-      attempts: 3,
-      fetch: trusting(certs.ca),
+  for (const [name, expected] of [
+    ["other", /^ERR_TLS_CERT_ALTNAME_INVALID$/],
+    ["eku", /^INVALID_PURPOSE$/],
+    // OpenSSL reports a non-CA intermediate as INVALID_CA or INVALID_PURPOSE.
+    ["chained", /^INVALID_(CA|PURPOSE)$/],
+  ] as const) {
+    it(`refuses ${name} (${expected}) at once`, async () => {
+      const s = server(name);
+      const client = new Client({ url: s.url, key: KEY, attempts: 3, fetch: trusting(pkis.ca) });
+      const error = await client.send(EVENT).catch((e: unknown) => e);
+      assert.ok(error instanceof UnavailableError, String(error));
+      assert.equal(error.reason, "tls");
+      assert.match(code(error), expected);
+      assert.equal(s.connections, 1);
+      assert.equal(s.seen.length, 0);
     });
-    const error = await client.send(EVENT).catch((e: unknown) => e);
-    assert.ok(error instanceof UnavailableError, String(error));
-    assert.equal(error.reason, "tls");
-    assert.equal(code(error), "ERR_TLS_CERT_ALTNAME_INVALID");
-    assert.equal(wrongName.connections, 1);
-    assert.equal(wrongName.seen.length, 0);
-  });
+  }
 });

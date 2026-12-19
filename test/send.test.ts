@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { createServer } from "node:net";
 import { after, afterEach, before, describe, it } from "node:test";
 import { inspect } from "node:util";
+import { clean } from "../src/client.js";
 import {
   Client,
   type ClientOptions,
   type Event,
   EventIdConflictError,
+  type Fetch,
   InvalidEventError,
   RefusedError,
   UnauthorizedError,
@@ -16,7 +19,7 @@ import {
 import { type Handler, KEY, RECEIPT, type Running, reply, start } from "./server.js";
 
 const EVENT = {
-  eventId: "claims-42-step-3",
+  eventId: "e-1",
   aiSystem: "claims-triage",
   kind: "model.call",
   occurredAt: { unixMicros: 1797689509123456n },
@@ -84,7 +87,7 @@ describe("request", () => {
     assert.equal(seen.headers["content-type"], "application/json");
     assert.equal(seen.headers["user-agent"], "vitnum-js/0.1.0");
     assert.deepEqual(JSON.parse(seen.body.toString()), {
-      event_id: "claims-42-step-3",
+      event_id: "e-1",
       ai_system: "claims-triage",
       kind: "model.call",
       occurred_at: "2026-12-19T14:11:49.123456Z",
@@ -95,7 +98,7 @@ describe("request", () => {
   });
 
   it("leaves absent fields out and sends a payload as it is", async () => {
-    const server = await serve((_req, res) => reply(res, 200, { ...RECEIPT, stream: 1 }));
+    const server = await serve((_req, res) => reply(res, 200, { ...RECEIPT, stream: null }));
     const payload = { b: [1, "x"], a: { nested: null } };
     const receipt = await client(server.url).send({
       ...EVENT,
@@ -106,7 +109,7 @@ describe("request", () => {
     assert.deepEqual(receipt, { eventId: "e-1", sequenceNum: 7, eventHash: "ab".repeat(32) });
     assert.equal(
       server.seen[0]?.body.toString(),
-      `{"event_id":"claims-42-step-3","ai_system":"claims-triage","kind":"model.call","occurred_at":"2026-12-19T14:11:49Z","payload":${JSON.stringify(payload)}}`,
+      `{"event_id":"e-1","ai_system":"claims-triage","kind":"model.call","occurred_at":"2026-12-19T14:11:49Z","payload":${JSON.stringify(payload)}}`,
     );
   });
 
@@ -162,6 +165,15 @@ describe("answers", () => {
     assert.equal(error.kind, "event_id_conflict");
   });
 
+  it("400 invalid_event with a code that is not a token keeps the field", async () => {
+    const server = await serve((_req, res) =>
+      reply(res, 400, { error: "invalid_event", field: "kind", code: "c".repeat(65) }),
+    );
+    const error = await failure(client(server.url).send(EVENT));
+    assert.ok(error instanceof InvalidEventError);
+    assert.deepEqual([error.field, error.code], ["kind", "unknown"]);
+  });
+
   it("400 invalid_event is InvalidEventError", async () => {
     const server = await serve((_req, res) =>
       reply(res, 400, { error: "invalid_event", field: "occurred_at", code: "format" }),
@@ -193,6 +205,14 @@ describe("answers", () => {
     [304, undefined, "unknown"],
     [307, { error: "moved" }, "moved"],
     [308, undefined, "unknown"],
+    [403, { error: "x".repeat(64) }, "x".repeat(64)],
+    [403, { error: "x".repeat(65) }, "unknown"],
+    [403, { error: "" }, "unknown"],
+    [403, { error: "has space" }, "unknown"],
+    [403, { error: "åäö" }, "unknown"],
+    [400, { error: "invalid_event", field: "has space", code: "c" }, "unknown"],
+    [400, { error: "invalid_event", field: "", code: "c" }, "unknown"],
+    [400, { error: "invalid_event", field: "f".repeat(65), code: "c" }, "unknown"],
   ];
   for (const [status, body, code] of refused) {
     it(`${status} ${JSON.stringify(body) ?? "empty"} is RefusedError(${status}, ${code})`, async () => {
@@ -208,6 +228,16 @@ describe("answers", () => {
   }
 
   const malformed: unknown[] = [
+    { ...RECEIPT, event_id: "other" },
+    { ...RECEIPT, event_hash: "AB".repeat(32) },
+    { ...RECEIPT, event_hash: "a".repeat(63) },
+    { ...RECEIPT, event_hash: "a".repeat(65) },
+    { ...RECEIPT, event_hash: `${"a".repeat(63)}g` },
+    { ...RECEIPT, stream: "main\u0007" },
+    { ...RECEIPT, stream: "" },
+    { ...RECEIPT, stream: 1 },
+    { ...RECEIPT, content_mode: "m".repeat(65) },
+    { ...RECEIPT, content_mode: "has space" },
     "not json",
     "",
     [RECEIPT],
@@ -237,7 +267,10 @@ describe("retry-after", { concurrency: true }, () => {
     [503, "abc", 1000],
     [503, "-1", 1000],
     [429, "1", 1000],
-    [429, "2 seconds", 2000],
+    [429, "2 seconds", 1000],
+    [429, "+1", 1000],
+    [503, "", 1000],
+    [503, "Wed, 21 Oct 2026 07:28:00 GMT", 1000],
     [429, "0", 0],
   ];
   for (const [status, value, wait] of retried) {
@@ -456,6 +489,12 @@ describe("transport failures", () => {
     ["connect timeout", failed(coded("UND_ERR_CONNECT_TIMEOUT")), "timeout", 2],
     ["ETIMEDOUT", failed(failed(coded("ETIMEDOUT"))), "timeout", 2],
     ["expired certificate", failed(coded("CERT_HAS_EXPIRED")), "tls", 1],
+    ["invalid purpose", failed(coded("INVALID_PURPOSE")), "tls", 1],
+    ["invalid CA", failed(coded("INVALID_CA")), "tls", 1],
+    ["path length", failed(coded("PATH_LENGTH_EXCEEDED")), "tls", 1],
+    ["hostname mismatch", failed(coded("HOSTNAME_MISMATCH")), "tls", 1],
+    ["CRL missing", failed(coded("UNABLE_TO_GET_CRL")), "tls", 1],
+    ["CRL expired", failed(coded("CRL_HAS_EXPIRED")), "tls", 1],
     [
       "unknown issuer without a code",
       failed(new Error("invalid peer certificate: UnknownIssuer")),
@@ -477,7 +516,9 @@ describe("transport failures", () => {
       const error = await failure(client("https://h.example", { fetch, attempts: 2 }).send(EVENT));
       assert.ok(error instanceof UnavailableError);
       assert.equal(error.reason, reason);
-      assert.equal(error.cause, thrown);
+      const cause = error.cause as Error;
+      assert.equal(cause.message, "");
+      assert.equal(cause.name, thrown instanceof Error ? thrown.name : typeof thrown);
       assert.equal(n, calls);
     });
   }
@@ -569,5 +610,295 @@ describe("concurrency", () => {
       receipts.map((r) => r.eventId),
       ids,
     );
+  });
+});
+
+describe("response size", () => {
+  const big = " ".repeat(70 * 1024);
+
+  it("a receipt of exactly 64 KiB is read", async () => {
+    const text = JSON.stringify(RECEIPT);
+    const server = await serve((_req, res) =>
+      reply(res, 201, text + " ".repeat(65536 - text.length)),
+    );
+    assert.equal((await client(server.url).send(EVENT)).eventId, "e-1");
+  });
+
+  for (const [name, headers] of [
+    ["streamed", {}],
+    ["announced", { "content-length": String(big.length + 2) }],
+  ] as const) {
+    it(`a ${name} 200 over 64 KiB is malformed_receipt without retry`, async () => {
+      const server = await serve((_req, res) => reply(res, 200, `{}${big}`, headers));
+      const error = await failure(client(server.url).send(EVENT));
+      assert.ok(error instanceof UnavailableError);
+      assert.equal(error.reason, "malformed_receipt");
+      assert.equal(server.seen.length, 1);
+    });
+  }
+
+  it("a large error body gives code unknown", async () => {
+    const server = await serve((_req, res, n) =>
+      reply(res, n === 1 ? 500 : 400, `{"error":"internal","field":"f","code":"c"}${big}`),
+    );
+    for (const status of [500, 400]) {
+      const error = await failure(client(server.url).send({ ...EVENT, eventId: "x" }));
+      assert.ok(error instanceof RefusedError);
+      assert.deepEqual([error.status, error.code], [status, "unknown"]);
+    }
+  });
+
+  it("an announced large body is not read, even from a broken stream", async () => {
+    const fetch: Fetch = async () => ({
+      status: 201,
+      headers: new Headers({ "content-length": "65537" }),
+      body: new ReadableStream<Uint8Array>({ start: (c) => c.error(new Error("broken")) }),
+      text: async () => "",
+    });
+    const error = await failure(client("https://h.example", { fetch }).send(EVENT));
+    assert.equal((error as UnavailableError).reason, "malformed_receipt");
+  });
+
+  it("a large busy answer is still retried by its status", async () => {
+    const server = await serve((_req, res, n) =>
+      n === 1 ? reply(res, 503, big, { "retry-after": "0" }) : reply(res, 201, RECEIPT),
+    );
+    assert.equal((await client(server.url).send(EVENT)).eventId, "e-1");
+    assert.equal(server.seen.length, 2);
+  });
+
+  it("falls back to text() when there is no body stream, with the same limit", async () => {
+    const answers = [`{}${big}`, JSON.stringify(RECEIPT)];
+    const fetch: Fetch = async () => {
+      const text = answers.shift() ?? "";
+      return { status: 201, headers: new Headers(), text: async () => text };
+    };
+    const c = client("https://h.example", { fetch });
+    assert.equal(((await failure(c.send(EVENT))) as UnavailableError).reason, "malformed_receipt");
+    assert.equal((await c.send(EVENT)).eventId, "e-1");
+  });
+});
+
+describe("wall clock", () => {
+  it("the deadline stops a body sent one byte at a time", async () => {
+    const server = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      const timer = setInterval(() => res.write(" "), 50);
+      res.on("close", () => clearInterval(timer));
+    });
+    const t0 = performance.now();
+    const error = await failure(client(server.url, { timeout: 5000, deadline: 600 }).send(EVENT));
+    assert.ok(error instanceof UnavailableError);
+    assert.equal(error.reason, "timeout");
+    assert.ok(performance.now() - t0 < 1200);
+  });
+
+  it("the deadline stops an injected fetch that ignores the signal", async () => {
+    const hang: Fetch = () => new Promise(() => {});
+    const t0 = performance.now();
+    const error = await failure(
+      client("https://h.example", { fetch: hang, deadline: 300 }).send(EVENT),
+    );
+    assert.equal((error as UnavailableError).reason, "timeout");
+    assert.ok(performance.now() - t0 < 1000);
+  });
+
+  it("the deadline stops a body stream that never ends and ignores the signal", async () => {
+    const fetch: Fetch = async () => ({
+      status: 201,
+      headers: new Headers(),
+      body: new ReadableStream<Uint8Array>({ pull: () => new Promise(() => {}) }),
+      text: async () => "",
+    });
+    const error = await failure(client("https://h.example", { fetch, deadline: 300 }).send(EVENT));
+    assert.equal((error as UnavailableError).reason, "timeout");
+  });
+
+  it("leaves no listener on a long-lived caller signal", async () => {
+    const server = await serve((_req, res, n) =>
+      n % 2 ? reply(res, 502) : reply(res, 201, RECEIPT),
+    );
+    const shutdown = new AbortController();
+    const c = client(server.url);
+    for (let i = 0; i < 5; i++) await c.send(EVENT, { signal: shutdown.signal });
+    assert.equal(getEventListeners(shutdown.signal, "abort").length, 0);
+  });
+});
+
+describe("followed redirects", () => {
+  it("a response the fetch reached by a redirect is refused", async () => {
+    const fetch: Fetch = async () => ({
+      status: 201,
+      redirected: true,
+      headers: new Headers(),
+      text: async () => JSON.stringify(RECEIPT),
+    });
+    const error = await failure(client("https://h.example", { fetch }).send(EVENT));
+    assert.ok(error instanceof RefusedError);
+    assert.deepEqual([error.status, error.code], [0, "unknown"]);
+  });
+});
+
+describe("causes", () => {
+  const thrower =
+    (thrown: unknown): Fetch =>
+    async () => {
+      throw thrown;
+    };
+  const caught = async (thrown: unknown) =>
+    (await failure(
+      client("https://h.example", { fetch: thrower(thrown), attempts: 1 }).send(EVENT),
+    )) as UnavailableError;
+
+  it("an injected fetch's error keeps only its name and first code", async () => {
+    const thrown = new TypeError(`fetch failed ${KEY}`, {
+      cause: Object.assign(new Error("inner"), { code: "ECONNRESET", request: { headers: {} } }),
+    });
+    Object.assign(thrown, { options: { headers: { authorization: KEY } } });
+    const error = await caught(thrown);
+    const cause = error.cause as Error & { code?: string };
+    assert.deepEqual([cause.name, cause.message, cause.code], ["TypeError", "", "ECONNRESET"]);
+    assert.deepEqual(Object.keys(cause).sort(), ["code", "name"]);
+    assert.equal(Object.hasOwn(cause, "cause"), false);
+    assert.ok(!inspect(error, { depth: null, showHidden: true }).includes(KEY));
+  });
+
+  it("an injected fetch's odd names and codes are not kept", async () => {
+    const odd = Object.assign(new Error("x"), { code: "has space" });
+    odd.name = "a b";
+    const cause = (await caught(odd)).cause as Error & { code?: string };
+    assert.deepEqual([cause.name, cause.code], ["Error", undefined]);
+    assert.equal(((await caught(`text ${KEY}`)).cause as Error).name, "string");
+    assert.equal(((await caught(null)).cause as Error).name, "object");
+  });
+
+  it("a cause from the global fetch is dropped when it shows the key", () => {
+    const plain = new TypeError("fetch failed", { cause: new Error("ECONNREFUSED") });
+    assert.equal(clean(plain, KEY), plain);
+    assert.equal(clean(new TypeError("x", { cause: new Error(`bad ${KEY}`) }), KEY), undefined);
+    assert.equal(clean(`string with ${KEY}`, KEY), undefined);
+    assert.equal(clean("plain", KEY), "plain");
+    assert.equal(clean(new Error("x", { cause: "plain" }), KEY) instanceof Error, true);
+  });
+
+  it("status errors have no own cause", async () => {
+    const server = await serve((_req, res) => reply(res, 502));
+    const error = await failure(client(server.url, { attempts: 1 }).send(EVENT));
+    assert.equal(Object.hasOwn(error, "cause"), false);
+  });
+
+  it("the key never shows through a wrapper that keeps the init", async () => {
+    const fetch: Fetch = async (url, init) => {
+      throw Object.assign(new Error(`request to ${url} failed`), { options: init });
+    };
+    const error = await failure(client("https://h.example", { fetch, attempts: 1 }).send(EVENT));
+    assert.ok(!inspect(error, { depth: null, showHidden: true }).includes(KEY));
+  });
+});
+
+describe("local configuration", () => {
+  const saved = { ...process.env };
+  afterEach(() => {
+    for (const name of [
+      "NODE_TLS_REJECT_UNAUTHORIZED",
+      "NODE_USE_ENV_PROXY",
+      "HTTP_PROXY",
+      "NO_PROXY",
+    ]) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+  });
+
+  it("a fetch-blocked port is config and sends nothing", async () => {
+    let calls = 0;
+    const fetch: Fetch = async () => {
+      calls++;
+      throw new Error("unreachable");
+    };
+    for (const c of [
+      client("http://127.0.0.1:6000"),
+      client("https://h.example:10080", { fetch }),
+    ]) {
+      assert.equal(((await failure(c.send(EVENT))) as UnavailableError).reason, "config");
+    }
+    assert.equal(calls, 0);
+  });
+
+  it("refuses https through the global fetch when TLS checks are turned off", async () => {
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    const error = await failure(client("https://127.0.0.1:65000").send(EVENT));
+    assert.equal((error as UnavailableError).reason, "config");
+    const fetch: Fetch = async () => ({
+      status: 201,
+      headers: new Headers(),
+      text: async () => JSON.stringify(RECEIPT),
+    });
+    assert.equal((await client("https://h.example", { fetch }).send(EVENT)).eventId, "e-1");
+  });
+
+  it("refuses plain http through the global fetch when an env proxy would carry it", async () => {
+    const server = await serve((_req, res) => reply(res, 201, RECEIPT));
+    process.env.NODE_USE_ENV_PROXY = "1";
+    process.env.HTTP_PROXY = "http://proxy.example:3128";
+    const error = await failure(client(server.url).send(EVENT));
+    assert.equal((error as UnavailableError).reason, "config");
+    assert.equal(server.seen.length, 0);
+    process.env.NO_PROXY = "localhost, 127.0.0.1";
+    assert.equal((await client(server.url).send(EVENT)).eventId, "e-1");
+    process.env.NO_PROXY = "*";
+    assert.equal((await client(server.url).send(EVENT)).eventId, "e-1");
+    delete process.env.NO_PROXY;
+    delete process.env.NODE_USE_ENV_PROXY;
+    process.execArgv.push("--use-env-proxy");
+    try {
+      assert.equal(
+        ((await failure(client(server.url).send(EVENT))) as UnavailableError).reason,
+        "config",
+      );
+    } finally {
+      process.execArgv.pop();
+    }
+    delete process.env.HTTP_PROXY;
+    process.env.NODE_USE_ENV_PROXY = "1";
+    assert.equal((await client(server.url).send(EVENT)).eventId, "e-1");
+  });
+
+  it("an env that cannot be read gives key_unavailable", async () => {
+    process.env.VITNUM_KEY = KEY;
+    const c = new Client({ url: "https://h.example" });
+    delete process.env.VITNUM_KEY;
+    const saved = globalThis.process;
+    const denied = {
+      get env(): never {
+        throw new Error("NotCapable: requires env access");
+      },
+    };
+    Object.defineProperty(globalThis, "process", {
+      value: denied,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      assert.equal(((await failure(c.send(EVENT))) as UnavailableError).reason, "key_unavailable");
+    } finally {
+      Object.defineProperty(globalThis, "process", {
+        value: saved,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+});
+
+describe("types", () => {
+  it("payload takes interface types", () => {
+    interface ModelCall {
+      prompt: string;
+      tokens: number;
+    }
+    const call: ModelCall = { prompt: "p", tokens: 1 };
+    const event: Event = { ...EVENT, payload: call };
+    assert.ok(event.payload);
   });
 });

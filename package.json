@@ -33,15 +33,15 @@
   ],
   "sideEffects": false,
   "engines": {
-    "node": ">=20.3"
+    "node": ">=20"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "lint": "biome lint .",
     "format": "biome format --write .",
     "check": "biome check .",
-    "pretest": "rm -rf build && tsc -p tsconfig.json --noEmit false --outDir build",
+    "pretest": "node -e \"fs.rmSync('build',{recursive:true,force:true})\" && tsc -p tsconfig.json --noEmit false --outDir build",
     "test": "node --test build/test/*.test.js",
     "coverage": "npm run pretest && node --test --experimental-test-coverage --test-coverage-include='build/src/**' --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 build/test/*.test.js",
     "prepack": "npm run build"

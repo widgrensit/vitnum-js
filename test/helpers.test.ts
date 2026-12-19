@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { rfc3339 } from "../src/client.js";
+import vm from "node:vm";
+import { retryAfter, rfc3339 } from "../src/client.js";
 import { jitter } from "../src/crypto.js";
 import {
   canonical,
@@ -56,6 +57,60 @@ describe("canonical", () => {
       cycle,
     ];
     for (const value of refused) assert.throws(() => canonical(value), TypeError);
+  });
+});
+
+describe("canonical nesting and realms", () => {
+  const nest = (depth: number) => {
+    let value: unknown = [];
+    for (let i = 1; i < depth; i++) value = i % 2 ? [value] : { a: value };
+    return value;
+  };
+
+  it("takes 1000 levels and refuses 1001 or far more with a TypeError", () => {
+    assert.ok(canonical(nest(1000)).length > 0);
+    assert.throws(() => canonical(nest(1001)), TypeError);
+    assert.throws(() => canonical(nest(20000)), TypeError);
+  });
+
+  it("takes plain objects and arrays from another realm", () => {
+    assert.equal(
+      canonicalText(vm.runInNewContext('({ b: [1, { c: null }], a: "x" })')),
+      '{"a":"x","b":[1,{"c":null}]}',
+    );
+    assert.equal(canonicalText(vm.runInNewContext("JSON.parse('{\"a\":[1]}')")), '{"a":[1]}');
+  });
+
+  it("refuses Array subclasses and objects that only look plain", () => {
+    class List extends Array {}
+    for (const value of [
+      List.from([1, 2]),
+      Object.create(Object.create(null)),
+      Math,
+      new Number(1),
+      vm.runInNewContext("new Map()"),
+      vm.runInNewContext("new (class X {})()"),
+    ]) {
+      assert.throws(() => canonical(value), TypeError);
+    }
+  });
+
+  it("ignores extra properties on an array and keeps an own __proto__ key", () => {
+    assert.equal(canonicalText(Object.assign([1], { x: 2 })), "[1]");
+    assert.equal(
+      canonicalText(JSON.parse('{"__proto__":{"x":1},"a":1}')),
+      '{"__proto__":{"x":1},"a":1}',
+    );
+  });
+});
+
+describe("retryAfter", () => {
+  it("takes only digits, optionally surrounded by spaces", () => {
+    assert.equal(retryAfter(" 2 "), 2000);
+    assert.equal(retryAfter("0"), 0);
+    for (const value of [null, "", " ", "+1", "-1", "1.5", "1s", "Wed, 21 Oct 2026 07:28:00 GMT"]) {
+      assert.equal(retryAfter(value), 1000, String(value));
+    }
   });
 });
 

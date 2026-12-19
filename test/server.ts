@@ -78,17 +78,51 @@ export const RECEIPT = { event_id: "e-1", sequence_num: 7, event_hash: "ab".repe
 
 export interface Pki {
   ca: string;
-  key: string;
-  cert: string;
-  otherKey: string;
-  otherCert: string;
+  /** Key and certificate (chain) per name: server, other, eku, chained. */
+  certs: Record<"server" | "other" | "eku" | "chained", { key: string; cert: string }>;
 }
 
-// A throwaway CA, a server certificate for 127.0.0.1 and one for another name.
+// A throwaway CA and server certificates: `server` is valid for 127.0.0.1,
+// `other` is for another name, `eku` is for client use only, and `chained`
+// comes through an intermediate that is not a CA.
 export function pki(): Pki {
   const dir = mkdtempSync(join(tmpdir(), "vitnum-pki-"));
   const at = (f: string) => join(dir, f);
   const ssl = (...args: string[]) => execFileSync("openssl", args, { stdio: "pipe" });
+  const read = (f: string) => readFileSync(at(f), "utf8");
+  const leaf = (name: string, ext: string, issuer: string) => {
+    writeFileSync(at(`${name}.ext`), ext);
+    ssl(
+      "req",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-keyout",
+      at(`${name}.key`),
+      "-out",
+      at(`${name}.csr`),
+      "-subj",
+      `/CN=${name}`,
+    );
+    ssl(
+      "x509",
+      "-req",
+      "-in",
+      at(`${name}.csr`),
+      "-CA",
+      at(`${issuer}.pem`),
+      "-CAkey",
+      at(`${issuer}.key`),
+      "-CAcreateserial",
+      "-out",
+      at(`${name}.pem`),
+      "-days",
+      "2",
+      "-extfile",
+      at(`${name}.ext`),
+    );
+    return { key: read(`${name}.key`), cert: read(`${name}.pem`) };
+  };
   try {
     ssl(
       "req",
@@ -105,48 +139,15 @@ export function pki(): Pki {
       "-subj",
       "/CN=vitnum test CA",
     );
-    for (const [name, san] of [
-      ["server", "IP:127.0.0.1,DNS:localhost"],
-      ["other", "DNS:other.example"],
-    ]) {
-      writeFileSync(at(`${name}.ext`), `subjectAltName=${san}\n`);
-      ssl(
-        "req",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-keyout",
-        at(`${name}.key`),
-        "-out",
-        at(`${name}.csr`),
-        "-subj",
-        `/CN=${name}`,
-      );
-      ssl(
-        "x509",
-        "-req",
-        "-in",
-        at(`${name}.csr`),
-        "-CA",
-        at("ca.pem"),
-        "-CAkey",
-        at("ca.key"),
-        "-CAcreateserial",
-        "-out",
-        at(`${name}.pem`),
-        "-days",
-        "2",
-        "-extfile",
-        at(`${name}.ext`),
-      );
-    }
-    const read = (f: string) => readFileSync(at(f), "utf8");
+    const ip = "subjectAltName=IP:127.0.0.1,DNS:localhost\n";
+    const server = leaf("server", ip, "ca");
+    const other = leaf("other", "subjectAltName=DNS:other.example\n", "ca");
+    const eku = leaf("eku", `${ip}extendedKeyUsage=clientAuth\n`, "ca");
+    const notCa = leaf("notca", "basicConstraints=CA:FALSE\n", "ca");
+    const chained = leaf("chained", ip, "notca");
     return {
       ca: read("ca.pem"),
-      key: read("server.key"),
-      cert: read("server.pem"),
-      otherKey: read("other.key"),
-      otherCert: read("other.pem"),
+      certs: { server, other, eku, chained: { key: chained.key, cert: chained.cert + notCa.cert } },
     };
   } finally {
     rmSync(dir, { recursive: true, force: true });
