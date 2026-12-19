@@ -85,7 +85,7 @@ describe("key", () => {
   it("refuses key and keyEnv together, and a bad keyEnv", () => {
     process.env.VITNUM_KEY = KEY;
     assert.throws(() => make({ keyEnv: "VITNUM_KEY" }), TypeError);
-    for (const keyEnv of ["", 1]) {
+    for (const keyEnv of ["", 1, null]) {
       assert.throws(
         () => new Client({ url: "https://h.example", keyEnv: keyEnv as string }),
         TypeError,
@@ -143,6 +143,15 @@ describe("numbers", () => {
       assert.equal(make({ [name]: 1 })[name], 1);
     });
   }
+
+  it("refuses a timeout or deadline beyond what a timer can hold", () => {
+    for (const name of ["timeout", "deadline"] as const) {
+      assert.equal(make({ [name]: 2147483647 })[name], 2147483647);
+      assert.throws(() => make({ [name]: 2147483648 }), TypeError);
+      assert.throws(() => make({ [name]: 2 ** 53 - 1 }), TypeError);
+    }
+    assert.equal(make({ attempts: 2 ** 53 - 1 }).attempts, 2 ** 53 - 1);
+  });
 
   it("has the documented defaults", () => {
     const client = make({});

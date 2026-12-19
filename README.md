@@ -1,8 +1,9 @@
 # vitnum
 
 TypeScript client for [Vitnum](https://vitnum.eu)'s evidence API: send AI
-events and keep the receipts. No runtime dependencies; it uses `fetch` and Web
-Crypto, so it runs on Node 20.3+, Deno, Bun and edge runtimes.
+events and keep the receipts. No runtime dependencies: it uses `fetch` and Web
+Crypto. ESM only. Tested on Node 20 and later; it is meant to work on Deno, Bun
+and edge runtimes too. The type declarations need TypeScript 5.7 or later.
 
 Pre-release. The API follows the Vitnum server and may change before 1.0.
 
@@ -49,8 +50,8 @@ with `UnavailableError("connection")` and the abort as `cause`.
 ## Content as a commitment
 
 An event holds at most one of `payload` (an object, sent as it is) and
-`payloadHash`; the `Event` type does not allow both. With neither, only the fact that the event happened is
-recorded. To keep content to yourself but provable, send its HMAC:
+`payloadHash`; the `Event` type does not allow both. With neither, only the
+fact that the event happened is recorded. To keep content to yourself but provable, send its HMAC:
 
 ```ts
 import { commitmentOf } from "vitnum";
@@ -62,22 +63,24 @@ const payloadHash = await commitmentOf(commitmentKey, { prompt, answer });
 `commitmentOf` hashes `canonical(value)`, RFC 8785 JSON, so every Vitnum
 client gives the same hash for the same data. `canonical` takes plain JSON
 data only: it refuses NaN, Infinity, BigInts beyond 2^53 - 1, lone
-surrogates, Maps, Dates and class instances, and leaves out object members
-that are `undefined`. `commitment(key, bytes)` hashes bytes you already have.
+surrogates, Maps, Dates, class instances and nesting deeper than 1000, and
+leaves out object members that are `undefined`. `commitment(key, bytes)` hashes bytes you already have.
 
 ## Retries, redirects and TLS
 
 Busy answers (429 and 503 asking for at most 2 s), 502, 504, timeouts and lost
 connections are retried with the same body, so an event is never recorded
 twice, until `attempts` or `deadline` runs out. Redirects are not followed,
-the URL must be `https` except on loopback, and the system CA store is used.
+the URL must be `https` except on loopback, the system CA store is used, and
+at most 64 KiB of an answer is read.
 
 Node's global `fetch` takes no CA option. For a server with a private CA
-either set `NODE_EXTRA_CA_CERTS`, or pass a `fetch` that trusts it, for
-example with undici:
+either set `NODE_EXTRA_CA_CERTS` (which adds to the system store), or pass a
+`fetch` that trusts it, for example with undici:
 
 ```ts
 import { Agent, fetch } from "undici";
+import { Client } from "vitnum";
 
 const dispatcher = new Agent({ connect: { ca: privateCaPem } });
 const client = new Client({
@@ -86,9 +89,20 @@ const client = new Client({
 });
 ```
 
+A `fetch` you pass must resolve for every HTTP status (wrappers such as ky
+throw on 4xx and 5xx by default), honour `redirect: "manual"` and `signal`,
+and never put the request, its headers or the key on the errors it throws.
+The client drops error causes that carry `request`, `headers`, `options` or
+`config`, and refuses an answer the `fetch` reached by a redirect.
+
 Proxies are whatever the runtime's `fetch` does. Node uses none unless
-`NODE_USE_ENV_PROXY=1` is set on a version that supports it, or the `fetch`
-you pass uses undici's `ProxyAgent` as the dispatcher.
+`NODE_USE_ENV_PROXY=1` (or `--use-env-proxy`) is set on a version that
+supports it, or the `fetch` you pass uses undici's `ProxyAgent`. With the
+global `fetch` a send fails with `UnavailableError("config")`, before
+anything is sent, when it would go to a plain `http` URL through such a proxy
+(unless `NO_PROXY` names the host) or when `NODE_TLS_REJECT_UNAUTHORIZED=0`
+turns certificate checks off. A port that `fetch` blocks fails the same way
+with any `fetch`.
 
 ## Personal data
 

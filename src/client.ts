@@ -6,12 +6,23 @@ import {
   UnauthorizedError,
   UnavailableError,
   type UnavailableReason,
+  VitnumError,
 } from "./errors.js";
 import { VERSION } from "./version.js";
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const MAX_WAIT = 2000;
+const MAX_TIMER = 2147483647;
+const LIMIT = 65536;
 const encoder = new TextEncoder();
+// https://fetch.spec.whatwg.org/#bad-port
+const BAD_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
+  103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465,
+  512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993,
+  995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668,
+  6669, 6679, 6697, 10080,
+]);
 
 /** A point in time: a `Date`, an RFC 3339 string sent as it is, or microseconds since the epoch. */
 export type Instant = Date | string | { unixMicros: bigint | number };
@@ -29,9 +40,16 @@ interface EventFields {
 
 /** The event content: sent as it is, as a hash, or left out. */
 export type Content =
-  | { payload?: Record<string, unknown> | undefined; payloadHash?: undefined }
-  /** `payloadHash` is 64 lowercase hex digits, for example from `commitmentOf`. */
-  | { payload?: undefined; payloadHash?: string | undefined };
+  | {
+      /** A JSON object, sent as it is. */
+      payload?: object | undefined;
+      payloadHash?: undefined;
+    }
+  | {
+      payload?: undefined;
+      /** 64 lowercase hex digits, for example from `commitmentOf`. */
+      payloadHash?: string | undefined;
+    };
 
 export type Event = EventFields & Content;
 
@@ -61,11 +79,19 @@ export interface ClientOptions {
   attempts?: number | undefined;
   /** Milliseconds for the whole send, waits included, 10000 by default. */
   deadline?: number | undefined;
-  /** A `fetch` to use instead of the global one, for example one trusting a private CA. */
+  /**
+   * A `fetch` to use instead of the global one, for example one trusting a
+   * private CA. It must resolve for every HTTP status, honour `redirect:
+   * "manual"` and `signal`, and never put the request, its headers or the
+   * key on the errors it throws.
+   */
   fetch?: Fetch | undefined;
 }
 
-/** The part of `fetch` the client uses; the global `fetch` and undici's both fit. */
+/**
+ * The part of `fetch` the client uses; the global `fetch` and undici's both
+ * fit. See `ClientOptions.fetch` for the contract.
+ */
 export type Fetch = (url: string, init: FetchInit) => Promise<FetchResponse>;
 
 export interface FetchInit {
@@ -79,7 +105,11 @@ export interface FetchInit {
 export interface FetchResponse {
   status: number;
   type?: string;
+  /** True when the fetch followed a redirect; the answer is then refused. */
+  redirected?: boolean;
   headers: { get(name: string): string | null };
+  /** Read with a 64 KiB limit; `text()` is used only when there is no body stream. */
+  body?: ReadableStream<Uint8Array> | null;
   text(): Promise<string>;
 }
 
@@ -95,6 +125,7 @@ export class Client {
   readonly deadline: number;
   readonly #key: string | undefined;
   readonly #fetch: Fetch;
+  readonly #injected: boolean;
 
   constructor(options: ClientOptions) {
     if (typeof options !== "object" || options === null) {
@@ -107,7 +138,7 @@ export class Client {
       this.#key = options.key;
       this.keyEnv = undefined;
     } else {
-      const name = options.keyEnv ?? "VITNUM_KEY";
+      const name = options.keyEnv === undefined ? "VITNUM_KEY" : options.keyEnv;
       if (typeof name !== "string" || name === "") {
         throw new TypeError("vitnum: keyEnv must be a non-empty string");
       }
@@ -116,9 +147,9 @@ export class Client {
       }
       this.keyEnv = name;
     }
-    this.timeout = positive("timeout", options.timeout, 5000);
-    this.attempts = positive("attempts", options.attempts, 3);
-    this.deadline = positive("deadline", options.deadline, 10000);
+    this.timeout = positive("timeout", options.timeout, 5000, MAX_TIMER);
+    this.attempts = positive("attempts", options.attempts, 3, Number.MAX_SAFE_INTEGER);
+    this.deadline = positive("deadline", options.deadline, 10000, MAX_TIMER);
     const custom = options.fetch;
     if (custom !== undefined && typeof custom !== "function") {
       throw new TypeError("vitnum: fetch must be a function");
@@ -126,6 +157,7 @@ export class Client {
     if (custom === undefined && typeof globalThis.fetch !== "function") {
       throw new TypeError("vitnum: no global fetch; pass one as the fetch option");
     }
+    this.#injected = custom !== undefined;
     this.#fetch = custom ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -140,6 +172,7 @@ export class Client {
     stopped(signal);
     const key = this.#key ?? env(this.keyEnv as string);
     if (!valid(key)) throw new UnavailableError("key_unavailable");
+    if (!this.#usable()) throw new UnavailableError("config");
     const headers = {
       authorization: `Bearer ${key}`,
       "content-type": "application/json",
@@ -152,6 +185,7 @@ export class Client {
         body,
         Math.max(1, Math.min(this.timeout, until - performance.now())),
         signal,
+        key,
       );
     let outcome = await attempt();
     for (let n = 1; outcome.retry; n++) {
@@ -175,41 +209,121 @@ export class Client {
     };
   }
 
-  async #attempt(
+  // Settings the client cannot override (Node's global fetch has no TLS or
+  // proxy option) must not weaken it: no unverified TLS, no proxy for http.
+  #usable(): boolean {
+    const url = new URL(this.url);
+    if (BAD_PORTS.has(Number(url.port))) return false;
+    if (this.#injected) return true;
+    if (url.protocol === "https:") return env("NODE_TLS_REJECT_UNAUTHORIZED") !== "0";
+    return !proxied(url.hostname);
+  }
+
+  #attempt(
     headers: Record<string, string>,
     body: Uint8Array<ArrayBuffer>,
     ms: number,
     signal: AbortSignal | undefined,
+    key: string,
   ): Promise<Outcome> {
-    let response: FetchResponse;
-    let text: string;
-    try {
-      response = await this.#fetch(`${this.url}/v1/events`, {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new DOMException("The attempt timed out", "TimeoutError")),
+      Math.ceil(ms),
+    );
+    const cancel = () => controller.abort(signal?.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
+    return this.#exchange(headers, body, controller.signal)
+      .catch((error: unknown) => this.#failed(error, signal, key))
+      .finally(() => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+      });
+  }
+
+  async #exchange(
+    headers: Record<string, string>,
+    body: Uint8Array<ArrayBuffer>,
+    signal: AbortSignal,
+  ): Promise<Outcome> {
+    const response = await guard(
+      this.#fetch(`${this.url}/v1/events`, {
         method: "POST",
         headers,
         body,
         redirect: "manual",
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(Math.ceil(ms))])
-          : AbortSignal.timeout(Math.ceil(ms)),
-      });
-      text = await response.text();
-    } catch (error) {
-      stopped(signal);
-      const reason = failure(error);
-      if (reason === "tls" || reason === "config") {
-        throw new UnavailableError(reason, { cause: error });
-      }
-      return { retry: true, reason, wait: 250 + jitter(), cause: error };
+        signal,
+      }),
+      signal,
+    );
+    // Browsers hide a redirect behind an opaque response with status 0; an
+    // injected fetch may have followed one.
+    if (response.type === "opaqueredirect" || response.redirected === true) {
+      discard(response);
+      throw new RefusedError(0, "unknown");
     }
-    return answer(response, text);
+    return answer(response, await read(response, signal));
+  }
+
+  #failed(error: unknown, signal: AbortSignal | undefined, key: string): Outcome {
+    if (error instanceof VitnumError) throw error;
+    stopped(signal);
+    const reason = failure(error);
+    const cause = clean(error, key, this.#injected);
+    if (reason === "tls" || reason === "config") throw new UnavailableError(reason, { cause });
+    return { retry: true, reason, wait: 250 + jitter(), cause };
   }
 }
 
-function answer(response: FetchResponse, text: string): Outcome {
+// Rejects as soon as the signal aborts, even if the promise never settles.
+function guard<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+// The body as text, or undefined when it is larger than LIMIT.
+async function read(response: FetchResponse, signal: AbortSignal): Promise<string | undefined> {
+  const length = response.headers.get("content-length");
+  if (length !== null && /^\s*\d+\s*$/.test(length) && Number(length) > LIMIT) {
+    discard(response);
+    return undefined;
+  }
+  if (!response.body) {
+    const text = await guard(response.text(), signal);
+    return encoder.encode(text).length > LIMIT ? undefined : text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await guard(reader.read(), signal);
+      if (done) break;
+      size += value.byteLength;
+      if (size > LIMIT) return undefined;
+      chunks.push(value);
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function discard(response: FetchResponse): void {
+  response.body?.cancel().catch(() => {});
+}
+
+function answer(response: FetchResponse, text: string | undefined): Outcome {
   const status = response.status;
-  // Browsers hide a redirect behind an opaque response with status 0.
-  if (response.type === "opaqueredirect") throw new RefusedError(0, "unknown");
   if (status === 200 || status === 201) return { retry: false, receipt: receipt(decoded(text)) };
   if (status === 401) throw new UnauthorizedError();
   if (status === 409) throw new EventIdConflictError();
@@ -220,7 +334,8 @@ function answer(response: FetchResponse, text: string): Outcome {
       typeof body.field === "string" &&
       typeof body.code === "string"
     ) {
-      throw new InvalidEventError(body.field, body.code);
+      if (!token(body.field)) throw new RefusedError(400, "unknown");
+      throw new InvalidEventError(body.field, token(body.code) ? body.code : "unknown");
     }
     throw new RefusedError(400, code(body));
   }
@@ -255,9 +370,9 @@ function receipt(body: Record<string, unknown>): Receipt {
   return out;
 }
 
-function decoded(text: string): Record<string, unknown> {
+function decoded(text: string | undefined): Record<string, unknown> {
   try {
-    const value: unknown = JSON.parse(text);
+    const value: unknown = JSON.parse(text ?? "");
     if (typeof value === "object" && value !== null && !Array.isArray(value)) {
       return value as Record<string, unknown>;
     }
@@ -266,16 +381,21 @@ function decoded(text: string): Record<string, unknown> {
 }
 
 function code(body: Record<string, unknown>): string {
-  return typeof body.error === "string" ? body.error : "unknown";
+  return token(body.error) ? body.error : "unknown";
 }
 
-/** Milliseconds asked for by a retry-after header: its leading integer as seconds, else 1 s. */
+function token(value: unknown): value is string {
+  return typeof value === "string" && /^[\x21-\x7e]{1,64}$/.test(value);
+}
+
+/** Milliseconds asked for by a retry-after header: whole seconds, else 1 s. */
 export function retryAfter(value: string | null): number {
-  const match = value === null ? null : /^\+?(\d+)/.exec(value);
+  const match = value === null ? null : /^ *(\d+) *$/.exec(value);
   return match ? Number(match[1]) * 1000 : 1000;
 }
 
-const TLS = /CERT|SSL|TLS|SIGNATURE|ISSUER|SELF_SIGNED|HANDSHAKE/i;
+const TLS =
+  /CERT|SSL|TLS|SIGNATURE|ISSUER|SELF_SIGNED|HANDSHAKE|INVALID_PURPOSE|INVALID_CA|PATH_LENGTH|HOSTNAME_MISMATCH|CRL/i;
 const CONFIG = /^(ERR_INVALID|UND_ERR_INVALID|ERR_PROXY_INVALID|UND_ERR_NOT_SUPPORTED)/;
 
 // Sorts a fetch failure by its error codes and names, outermost first. Runtimes
@@ -301,6 +421,36 @@ function failure(error: unknown): "timeout" | "connection" | "tls" | "config" {
 
 function stopped(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new UnavailableError("connection", { cause: signal.reason });
+}
+
+const LEAKY = ["request", "headers", "options", "config"];
+
+// The cause kept on an error, or undefined when it could show the key.
+function clean(error: unknown, key: string, injected: boolean): unknown {
+  for (let e: unknown = error, depth = 0; e != null && depth < 8; depth++) {
+    if (typeof e === "object") {
+      const link = e;
+      if (injected && LEAKY.some((name) => name in link)) return undefined;
+      const { message, stack } = e as { message?: unknown; stack?: unknown };
+      if (`${message}${stack}`.includes(key)) return undefined;
+      e = (e as { cause?: unknown }).cause;
+    } else {
+      return String(e).includes(key) ? undefined : error;
+    }
+  }
+  return error;
+}
+
+// Whether Node's global fetch would send a request for this host via a proxy.
+function proxied(host: string): boolean {
+  const on =
+    env("NODE_USE_ENV_PROXY") === "1" ||
+    (globalThis as { process?: { execArgv?: string[] } }).process?.execArgv?.includes(
+      "--use-env-proxy",
+    ) === true;
+  if (!on || !(env("HTTP_PROXY") || env("http_proxy"))) return false;
+  const skip = `${env("NO_PROXY") ?? ""},${env("no_proxy") ?? ""}`.split(/[\s,]+/);
+  return !skip.includes("*") && !skip.includes(host.replace(/^\[|\]$/g, ""));
 }
 
 function wire(event: Event): Record<string, unknown> {
@@ -390,16 +540,21 @@ function valid(key: unknown): key is string {
   return true;
 }
 
+// Deno without --allow-env throws on reading process.env.
 function env(name: string): string | undefined {
-  const process = (globalThis as { process?: { env?: Record<string, string | undefined> } })
-    .process;
-  return process?.env?.[name];
+  try {
+    const process = (globalThis as { process?: { env?: Record<string, string | undefined> } })
+      .process;
+    return process?.env?.[name];
+  } catch {
+    return undefined;
+  }
 }
 
-function positive(name: string, given: unknown, fallback: number): number {
+function positive(name: string, given: unknown, fallback: number, max: number): number {
   const value = given === undefined ? fallback : given;
-  if (!Number.isSafeInteger(value) || (value as number) <= 0) {
-    throw new TypeError(`vitnum: ${name} must be a positive integer`);
+  if (!Number.isSafeInteger(value) || (value as number) <= 0 || (value as number) > max) {
+    throw new TypeError(`vitnum: ${name} must be a positive integer up to ${max}`);
   }
   return value as number;
 }

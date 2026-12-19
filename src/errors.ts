@@ -86,6 +86,6 @@ export class UnavailableError extends VitnumError {
     readonly reason: UnavailableReason,
     options?: { cause?: unknown },
   ) {
-    super(`vitnum: unavailable: ${reason}`, options);
+    super(`vitnum: unavailable: ${reason}`, options?.cause === undefined ? undefined : options);
   }
 }
