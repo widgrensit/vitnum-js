@@ -10,6 +10,7 @@ interface Vectors {
   jcs_must_refuse: string[];
   hmac_sha256: { key_hex: string; data: string; hex: string }[];
   rfc3339: { unix_micros: number; text: string }[];
+  jcs_depth: { max_containers: number; accepted: string[]; refused: string[] };
 }
 
 const vectors: Vectors = JSON.parse(
@@ -75,6 +76,41 @@ describe("hmac vectors", () => {
       assert.equal(await commitment(bytes(v.key_hex), new TextEncoder().encode(v.data)), v.hex);
     });
   }
+});
+
+describe("jcs depth vectors", () => {
+  const { max_containers: max, accepted, refused } = vectors.jcs_depth;
+  const arrays = (n: number, inner: unknown): unknown => {
+    let value = inner;
+    for (let i = 0; i < n; i++) value = [value];
+    return value;
+  };
+  const objects = (n: number, inner: unknown): unknown => {
+    let value = inner;
+    for (let i = 0; i < n; i++) value = { a: value };
+    return value;
+  };
+
+  it("has the cases this test builds", () => {
+    assert.equal(max, 1000);
+    assert.equal(accepted.length, 3);
+    assert.equal(refused.length, 2);
+  });
+
+  it(`accepts ${max} containers around a value`, () => {
+    assert.equal(canonicalText(arrays(max, 1)), `${"[".repeat(max)}1${"]".repeat(max)}`);
+    assert.equal(canonicalText(objects(max, 1)), `${'{"a":'.repeat(max)}1${"}".repeat(max)}`);
+    assert.deepEqual(
+      canonical(arrays(max - 1, [])),
+      new TextEncoder().encode(`${"[".repeat(max)}${"]".repeat(max)}`),
+    );
+  });
+
+  it(`refuses ${max + 1} arrays or objects with a TypeError`, () => {
+    assert.throws(() => canonical(arrays(max + 1, 1)), TypeError);
+    assert.throws(() => canonical(objects(max + 1, 1)), TypeError);
+    assert.throws(() => canonical(arrays(max, [])), TypeError);
+  });
 });
 
 describe("rfc3339 vectors", () => {
