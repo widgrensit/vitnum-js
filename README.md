@@ -92,8 +92,9 @@ const client = new Client({
 A `fetch` you pass must resolve for every HTTP status (wrappers such as ky
 throw on 4xx and 5xx by default), honour `redirect: "manual"` and `signal`,
 and never put the request, its headers or the key on the errors it throws.
-The client drops error causes that carry `request`, `headers`, `options` or
-`config`, and refuses an answer the `fetch` reached by a redirect.
+Of an error from a `fetch` you pass, the client keeps only its name and
+error code as `cause`, and it refuses an answer the `fetch` reached by a
+redirect.
 
 Proxies are whatever the runtime's `fetch` does. Node uses none unless
 `NODE_USE_ENV_PROXY=1` (or `--use-env-proxy`) is set on a version that

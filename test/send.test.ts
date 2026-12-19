@@ -3,6 +3,7 @@ import { getEventListeners } from "node:events";
 import { createServer } from "node:net";
 import { after, afterEach, before, describe, it } from "node:test";
 import { inspect } from "node:util";
+import { clean } from "../src/client.js";
 import {
   Client,
   type ClientOptions,
@@ -18,7 +19,7 @@ import {
 import { type Handler, KEY, RECEIPT, type Running, reply, start } from "./server.js";
 
 const EVENT = {
-  eventId: "claims-42-step-3",
+  eventId: "e-1",
   aiSystem: "claims-triage",
   kind: "model.call",
   occurredAt: { unixMicros: 1797689509123456n },
@@ -86,7 +87,7 @@ describe("request", () => {
     assert.equal(seen.headers["content-type"], "application/json");
     assert.equal(seen.headers["user-agent"], "vitnum-js/0.1.0");
     assert.deepEqual(JSON.parse(seen.body.toString()), {
-      event_id: "claims-42-step-3",
+      event_id: "e-1",
       ai_system: "claims-triage",
       kind: "model.call",
       occurred_at: "2026-12-19T14:11:49.123456Z",
@@ -97,7 +98,7 @@ describe("request", () => {
   });
 
   it("leaves absent fields out and sends a payload as it is", async () => {
-    const server = await serve((_req, res) => reply(res, 200, { ...RECEIPT, stream: 1 }));
+    const server = await serve((_req, res) => reply(res, 200, { ...RECEIPT, stream: null }));
     const payload = { b: [1, "x"], a: { nested: null } };
     const receipt = await client(server.url).send({
       ...EVENT,
@@ -108,7 +109,7 @@ describe("request", () => {
     assert.deepEqual(receipt, { eventId: "e-1", sequenceNum: 7, eventHash: "ab".repeat(32) });
     assert.equal(
       server.seen[0]?.body.toString(),
-      `{"event_id":"claims-42-step-3","ai_system":"claims-triage","kind":"model.call","occurred_at":"2026-12-19T14:11:49Z","payload":${JSON.stringify(payload)}}`,
+      `{"event_id":"e-1","ai_system":"claims-triage","kind":"model.call","occurred_at":"2026-12-19T14:11:49Z","payload":${JSON.stringify(payload)}}`,
     );
   });
 
@@ -227,6 +228,16 @@ describe("answers", () => {
   }
 
   const malformed: unknown[] = [
+    { ...RECEIPT, event_id: "other" },
+    { ...RECEIPT, event_hash: "AB".repeat(32) },
+    { ...RECEIPT, event_hash: "a".repeat(63) },
+    { ...RECEIPT, event_hash: "a".repeat(65) },
+    { ...RECEIPT, event_hash: `${"a".repeat(63)}g` },
+    { ...RECEIPT, stream: "main\u0007" },
+    { ...RECEIPT, stream: "" },
+    { ...RECEIPT, stream: 1 },
+    { ...RECEIPT, content_mode: "m".repeat(65) },
+    { ...RECEIPT, content_mode: "has space" },
     "not json",
     "",
     [RECEIPT],
@@ -505,7 +516,9 @@ describe("transport failures", () => {
       const error = await failure(client("https://h.example", { fetch, attempts: 2 }).send(EVENT));
       assert.ok(error instanceof UnavailableError);
       assert.equal(error.reason, reason);
-      assert.equal(error.cause, thrown);
+      const cause = error.cause as Error;
+      assert.equal(cause.message, "");
+      assert.equal(cause.name, thrown instanceof Error ? thrown.name : typeof thrown);
       assert.equal(n, calls);
     });
   }
@@ -732,32 +745,40 @@ describe("causes", () => {
     async () => {
       throw thrown;
     };
+  const caught = async (thrown: unknown) =>
+    (await failure(
+      client("https://h.example", { fetch: thrower(thrown), attempts: 1 }).send(EVENT),
+    )) as UnavailableError;
 
-  it("drops a cause from an injected fetch that carries the request", async () => {
-    for (const thrown of [
-      Object.assign(new Error("HTTPError"), { request: {}, options: {} }),
-      new TypeError("wrapped", { cause: Object.assign(new Error("x"), { config: {} }) }),
-      Object.assign(new Error("x"), { headers: {} }),
-    ]) {
-      const error = await failure(
-        client("https://h.example", { fetch: thrower(thrown), attempts: 1 }).send(EVENT),
-      );
-      assert.equal((error as UnavailableError).reason, "connection");
-      assert.equal(Object.hasOwn(error, "cause"), false);
-    }
+  it("an injected fetch's error keeps only its name and first code", async () => {
+    const thrown = new TypeError(`fetch failed ${KEY}`, {
+      cause: Object.assign(new Error("inner"), { code: "ECONNRESET", request: { headers: {} } }),
+    });
+    Object.assign(thrown, { options: { headers: { authorization: KEY } } });
+    const error = await caught(thrown);
+    const cause = error.cause as Error & { code?: string };
+    assert.deepEqual([cause.name, cause.message, cause.code], ["TypeError", "", "ECONNRESET"]);
+    assert.deepEqual(Object.keys(cause).sort(), ["code", "name"]);
+    assert.equal(Object.hasOwn(cause, "cause"), false);
+    assert.ok(!inspect(error, { depth: null, showHidden: true }).includes(KEY));
   });
 
-  it("drops a cause that shows the key, and keeps one that does not", async () => {
-    for (const thrown of [new Error(`bad ${KEY}`), `string with ${KEY}`]) {
-      const error = await failure(
-        client("https://h.example", { fetch: thrower(thrown), attempts: 1 }).send(EVENT),
-      );
-      assert.equal(Object.hasOwn(error, "cause"), false);
-    }
-    const error = await failure(
-      client("https://h.example", { fetch: thrower("plain"), attempts: 1 }).send(EVENT),
-    );
-    assert.equal(error.cause, "plain");
+  it("an injected fetch's odd names and codes are not kept", async () => {
+    const odd = Object.assign(new Error("x"), { code: "has space" });
+    odd.name = "a b";
+    const cause = (await caught(odd)).cause as Error & { code?: string };
+    assert.deepEqual([cause.name, cause.code], ["Error", undefined]);
+    assert.equal(((await caught(`text ${KEY}`)).cause as Error).name, "string");
+    assert.equal(((await caught(null)).cause as Error).name, "object");
+  });
+
+  it("a cause from the global fetch is dropped when it shows the key", () => {
+    const plain = new TypeError("fetch failed", { cause: new Error("ECONNREFUSED") });
+    assert.equal(clean(plain, KEY), plain);
+    assert.equal(clean(new TypeError("x", { cause: new Error(`bad ${KEY}`) }), KEY), undefined);
+    assert.equal(clean(`string with ${KEY}`, KEY), undefined);
+    assert.equal(clean("plain", KEY), "plain");
+    assert.equal(clean(new Error("x", { cause: "plain" }), KEY) instanceof Error, true);
   });
 
   it("status errors have no own cause", async () => {

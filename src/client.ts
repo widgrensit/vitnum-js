@@ -113,6 +113,13 @@ export interface FetchResponse {
   text(): Promise<string>;
 }
 
+interface Request {
+  id: string;
+  key: string;
+  headers: Record<string, string>;
+  body: Uint8Array<ArrayBuffer>;
+}
+
 type Outcome =
   | { retry: false; receipt: Receipt }
   | { retry: true; reason: UnavailableReason; wait: number; cause?: unknown };
@@ -173,19 +180,22 @@ export class Client {
     const key = this.#key ?? env(this.keyEnv as string);
     if (!valid(key)) throw new UnavailableError("key_unavailable");
     if (!this.#usable()) throw new UnavailableError("config");
-    const headers = {
-      authorization: `Bearer ${key}`,
-      "content-type": "application/json",
-      "user-agent": `vitnum-js/${VERSION}`,
+    const request: Request = {
+      id: event.eventId,
+      key,
+      headers: {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        "user-agent": `vitnum-js/${VERSION}`,
+      },
+      body,
     };
     const until = performance.now() + this.deadline;
     const attempt = () =>
       this.#attempt(
-        headers,
-        body,
+        request,
         Math.max(1, Math.min(this.timeout, until - performance.now())),
         signal,
-        key,
       );
     let outcome = await attempt();
     for (let n = 1; outcome.retry; n++) {
@@ -219,13 +229,7 @@ export class Client {
     return !proxied(url.hostname);
   }
 
-  #attempt(
-    headers: Record<string, string>,
-    body: Uint8Array<ArrayBuffer>,
-    ms: number,
-    signal: AbortSignal | undefined,
-    key: string,
-  ): Promise<Outcome> {
+  #attempt(request: Request, ms: number, signal: AbortSignal | undefined): Promise<Outcome> {
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(new DOMException("The attempt timed out", "TimeoutError")),
@@ -233,24 +237,20 @@ export class Client {
     );
     const cancel = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", cancel, { once: true });
-    return this.#exchange(headers, body, controller.signal)
-      .catch((error: unknown) => this.#failed(error, signal, key))
+    return this.#exchange(request, controller.signal)
+      .catch((error: unknown) => this.#failed(error, signal, request.key))
       .finally(() => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", cancel);
       });
   }
 
-  async #exchange(
-    headers: Record<string, string>,
-    body: Uint8Array<ArrayBuffer>,
-    signal: AbortSignal,
-  ): Promise<Outcome> {
+  async #exchange(request: Request, signal: AbortSignal): Promise<Outcome> {
     const response = await guard(
       this.#fetch(`${this.url}/v1/events`, {
         method: "POST",
-        headers,
-        body,
+        headers: request.headers,
+        body: request.body,
         redirect: "manual",
         signal,
       }),
@@ -262,14 +262,14 @@ export class Client {
       discard(response);
       throw new RefusedError(0, "unknown");
     }
-    return answer(response, await read(response, signal));
+    return answer(response, await read(response, signal), request.id);
   }
 
   #failed(error: unknown, signal: AbortSignal | undefined, key: string): Outcome {
     if (error instanceof VitnumError) throw error;
     stopped(signal);
     const reason = failure(error);
-    const cause = clean(error, key, this.#injected);
+    const cause = this.#injected ? tag(error) : clean(error, key);
     if (reason === "tls" || reason === "config") throw new UnavailableError(reason, { cause });
     return { retry: true, reason, wait: 250 + jitter(), cause };
   }
@@ -322,9 +322,11 @@ function discard(response: FetchResponse): void {
   response.body?.cancel().catch(() => {});
 }
 
-function answer(response: FetchResponse, text: string | undefined): Outcome {
+function answer(response: FetchResponse, text: string | undefined, id: string): Outcome {
   const status = response.status;
-  if (status === 200 || status === 201) return { retry: false, receipt: receipt(decoded(text)) };
+  if (status === 200 || status === 201) {
+    return { retry: false, receipt: receipt(decoded(text), id) };
+  }
   if (status === 401) throw new UnauthorizedError();
   if (status === 409) throw new EventIdConflictError();
   if (status === 400) {
@@ -350,24 +352,27 @@ function answer(response: FetchResponse, text: string | undefined): Outcome {
   throw new RefusedError(status, code(decoded(text)));
 }
 
-function receipt(body: Record<string, unknown>): Receipt {
+function receipt(body: Record<string, unknown>, id: string): Receipt {
   const { event_id, sequence_num, event_hash, stream, content_mode } = body;
   if (
-    typeof event_id !== "string" ||
+    event_id !== id ||
     !Number.isSafeInteger(sequence_num) ||
     (sequence_num as number) < 0 ||
-    typeof event_hash !== "string"
+    typeof event_hash !== "string" ||
+    !/^[0-9a-f]{64}$/.test(event_hash) ||
+    !label(stream) ||
+    !label(content_mode)
   ) {
     throw new UnavailableError("malformed_receipt");
   }
-  const out: Receipt = {
-    eventId: event_id,
-    sequenceNum: sequence_num as number,
-    eventHash: event_hash,
-  };
+  const out: Receipt = { eventId: id, sequenceNum: sequence_num as number, eventHash: event_hash };
   if (typeof stream === "string") out.stream = stream;
   if (typeof content_mode === "string") out.contentMode = content_mode;
   return out;
+}
+
+function label(value: unknown): boolean {
+  return value === undefined || value === null || token(value);
 }
 
 function decoded(text: string | undefined): Record<string, unknown> {
@@ -423,22 +428,32 @@ function stopped(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new UnavailableError("connection", { cause: signal.reason });
 }
 
-const LEAKY = ["request", "headers", "options", "config"];
-
-// The cause kept on an error, or undefined when it could show the key.
-function clean(error: unknown, key: string, injected: boolean): unknown {
+// The cause kept from the global fetch, or undefined when it could show the key.
+export function clean(error: unknown, key: string): unknown {
   for (let e: unknown = error, depth = 0; e != null && depth < 8; depth++) {
-    if (typeof e === "object") {
-      const link = e;
-      if (injected && LEAKY.some((name) => name in link)) return undefined;
-      const { message, stack } = e as { message?: unknown; stack?: unknown };
-      if (`${message}${stack}`.includes(key)) return undefined;
-      e = (e as { cause?: unknown }).cause;
-    } else {
-      return String(e).includes(key) ? undefined : error;
-    }
+    if (typeof e !== "object") return String(e).includes(key) ? undefined : error;
+    const { message, stack } = e as { message?: unknown; stack?: unknown };
+    if (`${message}${stack}`.includes(key)) return undefined;
+    e = (e as { cause?: unknown }).cause;
   }
   return error;
+}
+
+// What is kept of an error from an injected fetch: its name and the first
+// error code in its chain, never its message or other fields, which may hold
+// the request and its headers.
+function tag(error: unknown): Error {
+  const out = new Error("");
+  const name = error instanceof Error ? error.name : typeof error;
+  out.name = token(name) ? name : "Error";
+  for (let e: unknown = error, depth = 0; e instanceof Error && depth < 4; e = e.cause, depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (token(code)) {
+      (out as Error & { code?: string }).code = code;
+      break;
+    }
+  }
+  return out;
 }
 
 // Whether Node's global fetch would send a request for this host via a proxy.

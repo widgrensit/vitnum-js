@@ -6,7 +6,11 @@ import { KEY, type Pki, pki, RECEIPT, type Running, reply, start } from "./serve
 
 const EVENT = { eventId: "e-1", aiSystem: "s", kind: "k", occurredAt: new Date(0) } satisfies Event;
 
-const code = (error: Error) => String((error.cause as { cause?: { code?: unknown } }).cause?.code);
+// The global fetch keeps the whole cause; an injected one keeps a tag with the code.
+const code = (error: Error) => {
+  const cause = error.cause as { code?: unknown; cause?: { code?: unknown } };
+  return String(cause.code ?? cause.cause?.code);
+};
 
 // How a user trusts a private CA: undici's fetch with its own Agent.
 function trusting(ca: string): Fetch {
