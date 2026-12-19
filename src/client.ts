@@ -5,6 +5,7 @@ import {
   RefusedError,
   UnauthorizedError,
   UnavailableError,
+  type UnavailableReason,
 } from "./errors.js";
 import { VERSION } from "./version.js";
 
@@ -15,7 +16,7 @@ const encoder = new TextEncoder();
 /** A point in time: a `Date`, an RFC 3339 string sent as it is, or microseconds since the epoch. */
 export type Instant = Date | string | { unixMicros: bigint | number };
 
-export interface Event {
+interface EventFields {
   /** Stable across retries, so the server never records the event twice. No personal data. */
   eventId: string;
   aiSystem: string;
@@ -24,10 +25,19 @@ export interface Event {
   occurredAt: Instant;
   traceId?: string | undefined;
   parentEventId?: string | undefined;
-  /** Sent as it is. At most one of `payload` and `payloadHash`. */
-  payload?: Record<string, unknown> | undefined;
-  /** 64 lowercase hex digits, for example from `commitmentOf`. */
-  payloadHash?: string | undefined;
+}
+
+/** The event content: sent as it is, as a hash, or left out. */
+export type Content =
+  | { payload?: Record<string, unknown> | undefined; payloadHash?: undefined }
+  /** `payloadHash` is 64 lowercase hex digits, for example from `commitmentOf`. */
+  | { payload?: undefined; payloadHash?: string | undefined };
+
+export type Event = EventFields & Content;
+
+export interface SendOptions {
+  /** Aborting it stops the send with `UnavailableError("connection")`. */
+  signal?: AbortSignal | undefined;
 }
 
 export interface Receipt {
@@ -75,7 +85,7 @@ export interface FetchResponse {
 
 type Outcome =
   | { retry: false; receipt: Receipt }
-  | { retry: true; reason: string; wait: number; cause?: unknown };
+  | { retry: true; reason: UnavailableReason; wait: number; cause?: unknown };
 
 export class Client {
   readonly url: string;
@@ -124,8 +134,10 @@ export class Client {
    * same receipt. Busy answers, 502, 504 and network failures are retried with
    * the same body until `attempts` or `deadline` runs out.
    */
-  async send(event: Event): Promise<Receipt> {
+  async send(event: Event, options: SendOptions = {}): Promise<Receipt> {
     const body = encoder.encode(JSON.stringify(wire(event)));
+    const { signal } = options;
+    stopped(signal);
     const key = this.#key ?? env(this.keyEnv as string);
     if (!valid(key)) throw new UnavailableError("key_unavailable");
     const headers = {
@@ -135,13 +147,19 @@ export class Client {
     };
     const until = performance.now() + this.deadline;
     const attempt = () =>
-      this.#attempt(headers, body, Math.max(1, Math.min(this.timeout, until - performance.now())));
+      this.#attempt(
+        headers,
+        body,
+        Math.max(1, Math.min(this.timeout, until - performance.now())),
+        signal,
+      );
     let outcome = await attempt();
     for (let n = 1; outcome.retry; n++) {
       if (n >= this.attempts || performance.now() + outcome.wait >= until) {
         throw new UnavailableError(outcome.reason, { cause: outcome.cause });
       }
-      await sleep(outcome.wait);
+      await sleep(outcome.wait, signal);
+      stopped(signal);
       outcome = await attempt();
     }
     return outcome.receipt;
@@ -161,6 +179,7 @@ export class Client {
     headers: Record<string, string>,
     body: Uint8Array<ArrayBuffer>,
     ms: number,
+    signal: AbortSignal | undefined,
   ): Promise<Outcome> {
     let response: FetchResponse;
     let text: string;
@@ -170,12 +189,17 @@ export class Client {
         headers,
         body,
         redirect: "manual",
-        signal: AbortSignal.timeout(Math.ceil(ms)),
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(Math.ceil(ms))])
+          : AbortSignal.timeout(Math.ceil(ms)),
       });
       text = await response.text();
     } catch (error) {
+      stopped(signal);
       const reason = failure(error);
-      if (lasting(error, reason)) throw new UnavailableError(reason, { cause: error });
+      if (reason === "tls" || reason === "config") {
+        throw new UnavailableError(reason, { cause: error });
+      }
       return { retry: true, reason, wait: 250 + jitter(), cause: error };
     }
     return answer(response, text);
@@ -202,11 +226,11 @@ function answer(response: FetchResponse, text: string): Outcome {
   }
   if (status === 429 || status === 503) {
     const wait = retryAfter(response.headers.get("retry-after"));
-    if (wait > MAX_WAIT) throw new UnavailableError(`status_${status}`);
-    return { retry: true, reason: `status_${status}`, wait: wait + jitter() };
+    if (wait > MAX_WAIT) throw new UnavailableError(`status_${status}` as const);
+    return { retry: true, reason: `status_${status}` as const, wait: wait + jitter() };
   }
   if (status === 502 || status === 504) {
-    return { retry: true, reason: `status_${status}`, wait: 250 + jitter() };
+    return { retry: true, reason: `status_${status}` as const, wait: 250 + jitter() };
   }
   throw new RefusedError(status, code(decoded(text)));
 }
@@ -251,28 +275,32 @@ export function retryAfter(value: string | null): number {
   return match ? Number(match[1]) * 1000 : 1000;
 }
 
-function failure(error: unknown): string {
-  if (error instanceof Error) {
-    if (error.name === "TimeoutError" || error.name === "AbortError") return "timeout";
-    const cause = error.cause as { code?: unknown } | undefined;
-    if (typeof cause?.code === "string") return cause.code;
-    const own = (error as { code?: unknown }).code;
-    if (typeof own === "string") return own;
-  }
-  return "transport";
-}
-
 const TLS = /CERT|SSL|TLS|SIGNATURE|ISSUER|SELF_SIGNED|HANDSHAKE/i;
+const CONFIG = /^(ERR_INVALID|UND_ERR_INVALID|ERR_PROXY_INVALID|UND_ERR_NOT_SUPPORTED)/;
 
-// Certificate and TLS failures cannot be fixed by retrying. Runtimes that give
-// no error code (Deno, Bun) are judged by their messages.
-function lasting(error: unknown, reason: string): boolean {
-  if (reason !== "transport") return TLS.test(reason) && !/TIMEOUT/i.test(reason);
-  const messages = [];
-  for (let e: unknown = error; e instanceof Error && messages.length < 4; e = e.cause) {
+// Sorts a fetch failure by its error codes and names, outermost first. Runtimes
+// that give no code (Deno, Bun) are judged by their messages.
+function failure(error: unknown): "timeout" | "connection" | "tls" | "config" {
+  const codes: string[] = [];
+  const messages: string[] = [];
+  let timeout = false;
+  for (let e: unknown = error, depth = 0; e instanceof Error && depth < 4; e = e.cause, depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (typeof code === "string") codes.push(code);
+    if (e.name === "TimeoutError") timeout = true;
     messages.push(e.message);
   }
-  return messages.some((m) => /certificate|\btls\b|\bssl\b/i.test(m));
+  if (timeout || codes.some((c) => /TIMEOUT|TIMEDOUT/.test(c))) return "timeout";
+  if (codes.some((c) => TLS.test(c))) return "tls";
+  if (codes.some((c) => CONFIG.test(c))) return "config";
+  if (codes.length === 0 && messages.some((m) => /certificate|\btls\b|\bssl\b/i.test(m))) {
+    return "tls";
+  }
+  return "connection";
+}
+
+function stopped(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new UnavailableError("connection", { cause: signal.reason });
 }
 
 function wire(event: Event): Record<string, unknown> {
@@ -376,6 +404,14 @@ function positive(name: string, given: unknown, fallback: number): number {
   return value as number;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }

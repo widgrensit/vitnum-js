@@ -4,7 +4,9 @@ import { Agent, fetch as undiciFetch } from "undici";
 import { Client, type Event, type Fetch, UnavailableError } from "../src/index.js";
 import { KEY, type Pki, pki, RECEIPT, type Running, reply, start } from "./server.js";
 
-const EVENT: Event = { eventId: "e-1", aiSystem: "s", kind: "k", occurredAt: new Date(0) };
+const EVENT = { eventId: "e-1", aiSystem: "s", kind: "k", occurredAt: new Date(0) } satisfies Event;
+
+const code = (error: Error) => String((error.cause as { cause?: { code?: unknown } }).cause?.code);
 
 // How a user trusts a private CA: undici's fetch with its own Agent.
 function trusting(ca: string): Fetch {
@@ -46,7 +48,8 @@ describe("tls", () => {
     const client = new Client({ url: good.url, key: KEY, attempts: 3 });
     const error = await client.send(EVENT).catch((e: unknown) => e);
     assert.ok(error instanceof UnavailableError, String(error));
-    assert.match(error.reason, /CERT|SIGNATURE|ISSUER/);
+    assert.equal(error.reason, "tls");
+    assert.match(code(error), /CERT|SIGNATURE|ISSUER/);
     assert.equal(good.connections - before, 1);
     assert.equal(good.seen.length, seen);
     assert.ok(performance.now() - t0 < 250);
@@ -61,7 +64,8 @@ describe("tls", () => {
     });
     const error = await client.send(EVENT).catch((e: unknown) => e);
     assert.ok(error instanceof UnavailableError, String(error));
-    assert.equal(error.reason, "ERR_TLS_CERT_ALTNAME_INVALID");
+    assert.equal(error.reason, "tls");
+    assert.equal(code(error), "ERR_TLS_CERT_ALTNAME_INVALID");
     assert.equal(wrongName.connections, 1);
     assert.equal(wrongName.seen.length, 0);
   });

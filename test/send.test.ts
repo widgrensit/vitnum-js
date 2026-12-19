@@ -15,12 +15,12 @@ import {
 } from "../src/index.js";
 import { type Handler, KEY, RECEIPT, type Running, reply, start } from "./server.js";
 
-const EVENT: Event = {
+const EVENT = {
   eventId: "claims-42-step-3",
   aiSystem: "claims-triage",
   kind: "model.call",
   occurredAt: { unixMicros: 1797689509123456n },
-};
+} satisfies Event;
 
 const servers: Running[] = [];
 
@@ -32,6 +32,16 @@ async function serve(handler: Handler): Promise<Running> {
 
 function client(url: string, options: Partial<ClientOptions> = {}): Client {
   return new Client({ url, key: KEY, ...options });
+}
+
+function codes(error: unknown): string[] {
+  const out: string[] = [];
+  for (let e: unknown = error; e instanceof Error; e = e.cause) {
+    const code = (e as { code?: unknown }).code;
+    if (typeof code === "string") out.push(code);
+    if (e instanceof AggregateError) for (const inner of e.errors) out.push(...codes(inner));
+  }
+  return out;
 }
 
 async function failure(promise: Promise<unknown>): Promise<VitnumError> {
@@ -104,6 +114,12 @@ describe("request", () => {
     const server = await serve((_req, res, n) => reply(res, n === 1 ? 201 : 200, RECEIPT));
     const c = client(server.url);
     assert.deepEqual(await c.send(EVENT), await c.send(EVENT));
+  });
+
+  it("cannot type both payload and payloadHash", () => {
+    // @ts-expect-error payload and payloadHash are one choice
+    const both: Event = { ...EVENT, payload: {}, payloadHash: "ab".repeat(32) };
+    assert.ok(both);
   });
 
   it("refuses bad events before sending anything", async () => {
@@ -337,8 +353,59 @@ describe("retries", () => {
     const t0 = performance.now();
     const error = await failure(client(`http://127.0.0.1:${port}`, { attempts: 2 }).send(EVENT));
     assert.ok(error instanceof UnavailableError);
-    assert.equal(error.reason, "ECONNREFUSED");
+    assert.equal(error.reason, "connection");
+    assert.ok(codes(error).includes("ECONNREFUSED"), codes(error).join());
     assert.ok(performance.now() - t0 >= 250);
+  });
+});
+
+describe("caller signal", () => {
+  it("an aborted signal sends nothing", async () => {
+    const server = await serve((_req, res) => reply(res, 201, RECEIPT));
+    const reason = new Error("stop");
+    const error = await failure(
+      client(server.url).send(EVENT, { signal: AbortSignal.abort(reason) }),
+    );
+    assert.ok(error instanceof UnavailableError);
+    assert.equal(error.reason, "connection");
+    assert.equal(error.cause, reason);
+    assert.equal(server.seen.length, 0);
+  });
+
+  it("an abort during an attempt stops at once without retrying", async () => {
+    const server = await serve(() => {});
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 100);
+    const t0 = performance.now();
+    const error = await failure(
+      client(server.url, { timeout: 5000 }).send(EVENT, { signal: controller.signal }),
+    );
+    assert.ok(error instanceof UnavailableError);
+    assert.equal(error.reason, "connection");
+    assert.equal((error.cause as Error).name, "AbortError");
+    assert.equal(server.seen.length, 1);
+    assert.ok(performance.now() - t0 < 1000);
+  });
+
+  it("an abort during the wait before a retry stops at once", async () => {
+    const server = await serve((_req, res) => reply(res, 503, undefined, { "retry-after": "1" }));
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 100);
+    const t0 = performance.now();
+    const error = await failure(client(server.url).send(EVENT, { signal: controller.signal }));
+    assert.ok(error instanceof UnavailableError);
+    assert.equal(error.reason, "connection");
+    assert.equal(server.seen.length, 1);
+    assert.ok(performance.now() - t0 < 900);
+  });
+
+  it("a signal that is never aborted changes nothing", async () => {
+    const server = await serve((_req, res, n) =>
+      n === 1 ? reply(res, 502) : reply(res, 201, RECEIPT),
+    );
+    const receipt = await client(server.url).send(EVENT, { signal: new AbortController().signal });
+    assert.equal(receipt.eventId, "e-1");
+    assert.equal(server.seen.length, 2);
   });
 });
 
@@ -369,50 +436,36 @@ describe("redirects", () => {
 });
 
 describe("transport failures", () => {
+  const coded = (code: string, message = "x") => Object.assign(new Error(message), { code });
+  const failed = (cause: unknown) => new TypeError("fetch failed", { cause });
   const cases: [string, unknown, string, number][] = [
+    ["DNS failure", failed(coded("ENOTFOUND")), "connection", 2],
+    ["reset", failed(coded("ECONNRESET")), "connection", 2],
+    ["own code", coded("EPIPE"), "connection", 2],
     [
-      "DNS failure",
-      new TypeError("fetch failed", {
-        cause: Object.assign(new Error("x"), { code: "ENOTFOUND" }),
-      }),
-      "ENOTFOUND",
+      "a code beats a TLS-looking message",
+      failed(coded("ECONNRESET", "tls socket")),
+      "connection",
       2,
     ],
-    [
-      "reset",
-      new TypeError("fetch failed", {
-        cause: Object.assign(new Error("x"), { code: "ECONNRESET" }),
-      }),
-      "ECONNRESET",
-      2,
-    ],
-    ["own code", Object.assign(new Error("x"), { code: "EPIPE" }), "EPIPE", 2],
-    [
-      "TLS handshake timeout",
-      Object.assign(new Error("x"), { code: "ERR_TLS_HANDSHAKE_TIMEOUT" }),
-      "ERR_TLS_HANDSHAKE_TIMEOUT",
-      2,
-    ],
-    ["abort", new DOMException("aborted", "AbortError"), "timeout", 2],
-    ["no code", new TypeError("connection closed before message completed"), "transport", 2],
-    ["not an Error", "boom", "transport", 2],
-    [
-      "expired certificate",
-      new TypeError("fetch failed", {
-        cause: Object.assign(new Error("x"), { code: "CERT_HAS_EXPIRED" }),
-      }),
-      "CERT_HAS_EXPIRED",
-      1,
-    ],
+    ["another abort", new DOMException("aborted", "AbortError"), "connection", 2],
+    ["no code", new TypeError("connection closed before message completed"), "connection", 2],
+    ["not an Error", "boom", "connection", 2],
+    ["timeout signal", new DOMException("timed out", "TimeoutError"), "timeout", 2],
+    ["TLS handshake timeout", coded("ERR_TLS_HANDSHAKE_TIMEOUT"), "timeout", 2],
+    ["connect timeout", failed(coded("UND_ERR_CONNECT_TIMEOUT")), "timeout", 2],
+    ["ETIMEDOUT", failed(failed(coded("ETIMEDOUT"))), "timeout", 2],
+    ["expired certificate", failed(coded("CERT_HAS_EXPIRED")), "tls", 1],
     [
       "unknown issuer without a code",
-      new TypeError("error sending request", {
-        cause: new Error("invalid peer certificate: UnknownIssuer"),
-      }),
-      "transport",
+      failed(new Error("invalid peer certificate: UnknownIssuer")),
+      "tls",
       1,
     ],
-    ["TLS message without a code", new TypeError("tls handshake eof"), "transport", 1],
+    ["TLS message without a code", new TypeError("tls handshake eof"), "tls", 1],
+    ["invalid URL", failed(coded("ERR_INVALID_URL")), "config", 1],
+    ["invalid argument", failed(coded("UND_ERR_INVALID_ARG")), "config", 1],
+    ["unusable proxy", coded("ERR_PROXY_INVALID_CONFIG"), "config", 1],
   ];
   for (const [name, thrown, reason, calls] of cases) {
     it(`${name} gives ${reason} after ${calls} call(s)`, async () => {

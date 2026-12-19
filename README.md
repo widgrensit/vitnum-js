@@ -2,7 +2,7 @@
 
 TypeScript client for [Vitnum](https://vitnum.eu)'s evidence API: send AI
 events and keep the receipts. No runtime dependencies; it uses `fetch` and Web
-Crypto, so it runs on Node 20+, Deno, Bun and edge runtimes.
+Crypto, so it runs on Node 20.3+, Deno, Bun and edge runtimes.
 
 Pre-release. The API follows the Vitnum server and may change before 1.0.
 
@@ -38,13 +38,18 @@ string, or `{ unixMicros }` as a `bigint` or a number.
 
 A failed send throws a `VitnumError` with a `kind`: `UnauthorizedError`,
 `EventIdConflictError`, `InvalidEventError` (`field`, `code`), `RefusedError`
-(`status`, `code`) or `UnavailableError` (`reason`). A bad event or option is
-a `TypeError`.
+(`status`, `code`) or `UnavailableError`. Its `reason` is one of `status_429`,
+`status_502`, `status_503`, `status_504`, `timeout`, `connection`, `tls`,
+`config`, `malformed_receipt` or `key_unavailable`, and the underlying error,
+if any, is its `cause`. A bad event or option is a `TypeError`.
+
+`send(event, { signal })` takes an `AbortSignal`; aborting it stops the send
+with `UnavailableError("connection")` and the abort as `cause`.
 
 ## Content as a commitment
 
 An event holds at most one of `payload` (an object, sent as it is) and
-`payloadHash`. With neither, only the fact that the event happened is
+`payloadHash`; the `Event` type does not allow both. With neither, only the fact that the event happened is
 recorded. To keep content to yourself but provable, send its HMAC:
 
 ```ts
