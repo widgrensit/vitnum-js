@@ -1,0 +1,55 @@
+{
+  "name": "vitnum",
+  "version": "0.1.0",
+  "description": "Client for the Vitnum evidence API: send AI events and keep the receipts.",
+  "license": "MIT",
+  "author": "Widgrens IT AB",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/widgrensit/vitnum-js.git"
+  },
+  "homepage": "https://github.com/widgrensit/vitnum-js#readme",
+  "bugs": "https://github.com/widgrensit/vitnum-js/issues",
+  "keywords": [
+    "vitnum",
+    "ai",
+    "audit",
+    "evidence",
+    "jcs",
+    "rfc8785"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.3"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "check": "biome check .",
+    "pretest": "rm -rf build && tsc -p tsconfig.json --noEmit false --outDir build",
+    "test": "node --test build/test/*.test.js",
+    "coverage": "npm run pretest && node --test --experimental-test-coverage --test-coverage-include='build/src/**' --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 build/test/*.test.js",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^20.19.43",
+    "typescript": "^7.1.2",
+    "undici": "^7.30.5"
+  }
+}
