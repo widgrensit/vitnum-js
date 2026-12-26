@@ -25,7 +25,7 @@ const receipt = await client.send({
   kind: "model.call",
   occurredAt: new Date(),
 });
-// { eventId, sequenceNum, eventHash, stream?, contentMode? }
+// { eventId, sequenceNum, eventHash, stream?, contentMode?, heartbeatInterval? }
 ```
 
 The key is read from `VITNUM_KEY` (or the variable named by `keyEnv`) for
@@ -41,11 +41,46 @@ A failed send throws a `VitnumError` with a `kind`: `UnauthorizedError`,
 `EventIdConflictError`, `InvalidEventError` (`field`, `code`), `RefusedError`
 (`status`, `code`) or `UnavailableError`. Its `reason` is one of `status_429`,
 `status_502`, `status_503`, `status_504`, `timeout`, `connection`, `tls`,
-`config`, `malformed_receipt` or `key_unavailable`, and the underlying error,
-if any, is its `cause`. A bad event or option is a `TypeError`.
+`config`, `malformed_receipt`, `key_unavailable` or `source_closed`, and the
+underlying error, if any, is its `cause`. A 409 for anything but a reused
+`eventId` is a `RefusedError` with its code, such as `source_closed`. A bad
+event or option is a `TypeError`, and so is a kind starting with `vitnum.`,
+which is kept for sources.
 
 `send(event, { signal })` takes an `AbortSignal`; aborting it stops the send
 with `UnavailableError("connection")` and the abort as `cause`.
+
+## Numbered sources
+
+To let the server tell an event that was lost from one that never happened,
+send through a `Source`: one sending process for one AI system.
+
+```ts
+import { Client, Source } from "vitnum";
+
+const source = new Source({ client, aiSystem: "claims-triage" });
+await source.send(event);
+await source.close();
+```
+
+- It makes a random `id` and gives each event the next number once the
+  event is known to be well formed. An event sent again with the same
+  `eventId` after an `UnavailableError` keeps its number; at most 10,000
+  numbers are kept for a retry.
+- A number the server refused the event for (any 4xx but
+  `source_seq_conflict`) is sent as `vitnum.refused`, so the chain shows a
+  refusal there and not a gap.
+- Receipts carry the AI system's `heartbeatInterval`. While it is set, the
+  source sends `vitnum.heartbeat` whenever it has numbered nothing for that
+  many seconds. A heartbeat that does not arrive is sent again with the same
+  number and body, every 5 s and at the next interval, and no new number is
+  taken for another while it waits. At most 64 are in flight and 1,000 wait.
+  The timers do not keep a Node process alive.
+- `close()` sends what is still waiting, while the client's `deadline`
+  allows, then `vitnum.source_closed` last. `await using source = new
+  Source(...)` closes it too. A closed source throws
+  `UnavailableError("source_closed")`. A process that stops without closing
+  shows as silent on the server.
 
 ## Content as a commitment
 

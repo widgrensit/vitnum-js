@@ -16,7 +16,9 @@ export type UnavailableReason =
   | "config"
   | "malformed_receipt"
   /** The env key is missing or invalid at send time. */
-  | "key_unavailable";
+  | "key_unavailable"
+  /** The source is closed. */
+  | "source_closed";
 
 /** The server's or the network's answer to a send, when it is not a receipt. */
 export abstract class VitnumError extends Error {
