@@ -361,7 +361,9 @@ describe("waiting events", () => {
     const { fake, source } = local(
       refuseBad(async (body) => {
         if (body.kind === "vitnum.refused") {
-          if (slow) await sleep(80);
+          // Blocks the event loop, so the send ends after the deadline.
+          const end = performance.now() + (slow ? 80 : 0);
+          while (performance.now() < end) Math.random();
           return [502, {}];
         }
         return receipt()(body);
