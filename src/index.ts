@@ -21,4 +21,6 @@ export {
   UnavailableError,
   VitnumError,
 } from "./errors.js";
+export type { SourceOptions } from "./source.js";
+export { Source } from "./source.js";
 export { VERSION } from "./version.js";

@@ -1,6 +1,7 @@
 import { canonical } from "./canonical.js";
 
 const MIN_KEY = 32;
+const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 const encoder = new TextEncoder();
 
 /**
@@ -34,6 +35,21 @@ export function commitmentOf(key: Uint8Array, value: unknown): Promise<string> {
 /** 40 lowercase hex characters (160 bits) from a CSPRNG. */
 export function newEventId(): string {
   return hex(crypto.getRandomValues(new Uint8Array(20)));
+}
+
+/** 26 characters of lowercase base32, 130 random bits. */
+export function sourceId(): string {
+  let bits = 0n;
+  for (const b of crypto.getRandomValues(new Uint8Array(17))) bits = (bits << 8n) | BigInt(b);
+  bits >>= 6n;
+  let out = "";
+  for (let i = 25; i >= 0; i--) out += BASE32.charAt(Number((bits >> BigInt(5 * i)) & 31n));
+  return out;
+}
+
+/** An event id for a source's own events. */
+export function ownEventId(): string {
+  return `vitnum-${hex(crypto.getRandomValues(new Uint8Array(16)))}`;
 }
 
 /** Uniform random 1..250. */

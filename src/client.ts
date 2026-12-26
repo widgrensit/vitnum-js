@@ -64,6 +64,8 @@ export interface Receipt {
   eventHash: string;
   stream?: string;
   contentMode?: string;
+  /** The AI system's heartbeat interval in seconds now, or null for none. */
+  heartbeatInterval?: number | null;
 }
 
 export interface ClientOptions {
@@ -120,6 +122,14 @@ interface Request {
   body: Uint8Array<ArrayBuffer>;
 }
 
+/** Sends an event body already encoded as JSON; for `Source`. */
+export let post: (
+  client: Client,
+  text: string,
+  id: string,
+  options: SendOptions,
+) => Promise<Receipt>;
+
 type Outcome =
   | { retry: false; receipt: Receipt }
   | { retry: true; reason: UnavailableReason; wait: number; cause?: unknown };
@@ -133,6 +143,10 @@ export class Client {
   readonly #key: string | undefined;
   readonly #fetch: Fetch;
   readonly #injected: boolean;
+
+  static {
+    post = (client, text, id, options) => client.#post(text, id, options);
+  }
 
   constructor(options: ClientOptions) {
     if (typeof options !== "object" || options === null) {
@@ -174,14 +188,18 @@ export class Client {
    * the same body until `attempts` or `deadline` runs out.
    */
   async send(event: Event, options: SendOptions = {}): Promise<Receipt> {
-    const body = encoder.encode(JSON.stringify(wire(event)));
+    return this.#post(encoded(event), event.eventId, options);
+  }
+
+  async #post(text: string, id: string, options: SendOptions): Promise<Receipt> {
+    const body = encoder.encode(text);
     const { signal } = options;
     stopped(signal);
     const key = this.#key ?? env(this.keyEnv as string);
     if (!valid(key)) throw new UnavailableError("key_unavailable");
     if (!this.#usable()) throw new UnavailableError("config");
     const request: Request = {
-      id: event.eventId,
+      id,
       key,
       headers: {
         authorization: `Bearer ${key}`,
@@ -328,7 +346,12 @@ function answer(response: FetchResponse, text: string | undefined, id: string): 
     return { retry: false, receipt: receipt(decoded(text), id) };
   }
   if (status === 401) throw new UnauthorizedError();
-  if (status === 409) throw new EventIdConflictError();
+  if (status === 409) {
+    const conflict = code(decoded(text));
+    if (conflict === "event_id_conflict" || conflict === "unknown")
+      throw new EventIdConflictError();
+    throw new RefusedError(409, conflict);
+  }
   if (status === 400) {
     const body = decoded(text);
     if (
@@ -353,7 +376,7 @@ function answer(response: FetchResponse, text: string | undefined, id: string): 
 }
 
 function receipt(body: Record<string, unknown>, id: string): Receipt {
-  const { event_id, sequence_num, event_hash, stream, content_mode } = body;
+  const { event_id, sequence_num, event_hash, stream, content_mode, heartbeat_interval } = body;
   if (
     event_id !== id ||
     !Number.isSafeInteger(sequence_num) ||
@@ -361,14 +384,24 @@ function receipt(body: Record<string, unknown>, id: string): Receipt {
     typeof event_hash !== "string" ||
     !/^[0-9a-f]{64}$/.test(event_hash) ||
     !label(stream) ||
-    !label(content_mode)
+    !label(content_mode) ||
+    !interval(heartbeat_interval)
   ) {
     throw new UnavailableError("malformed_receipt");
   }
   const out: Receipt = { eventId: id, sequenceNum: sequence_num as number, eventHash: event_hash };
   if (typeof stream === "string") out.stream = stream;
   if (typeof content_mode === "string") out.contentMode = content_mode;
+  if (heartbeat_interval !== undefined) out.heartbeatInterval = heartbeat_interval as number | null;
   return out;
+}
+
+function interval(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= 86400)
+  );
 }
 
 function label(value: unknown): boolean {
@@ -468,13 +501,18 @@ function proxied(host: string): boolean {
   return !skip.includes("*") && !skip.includes(host.replace(/^\[|\]$/g, ""));
 }
 
+/** The event as JSON, checked before anything is sent. */
+export function encoded(event: Event): string {
+  return JSON.stringify(wire(event));
+}
+
 function wire(event: Event): Record<string, unknown> {
   if (typeof event !== "object" || event === null)
     throw new TypeError("vitnum: event must be an object");
   const out: Record<string, unknown> = {
     event_id: required(event.eventId, "eventId"),
     ai_system: required(event.aiSystem, "aiSystem"),
-    kind: required(event.kind, "kind"),
+    kind: own(required(event.kind, "kind")),
     occurred_at: rfc3339(event.occurredAt),
   };
   optional(out, "trace_id", event.traceId, "traceId");
@@ -491,6 +529,13 @@ function wire(event: Event): Record<string, unknown> {
   }
   optional(out, "payload_hash", payloadHash, "payloadHash");
   return out;
+}
+
+function own(kind: string): string {
+  if (kind.startsWith("vitnum.")) {
+    throw new TypeError("vitnum: kinds starting with vitnum. are kept for sources");
+  }
+  return kind;
 }
 
 function required(value: unknown, name: string): string {
