@@ -47,7 +47,7 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.11",
+    "@biomejs/biome": "^2.6.12",
     "@types/node": "^20.19.43",
     "typescript": "^7.1.2",
     "undici": "^7.30.5"
